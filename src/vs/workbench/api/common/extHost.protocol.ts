@@ -349,6 +349,8 @@ export interface MainThreadTextEditorsShape extends IDisposable {
 	$tryApplyEdits(id: string, modelVersionId: number, edits: ISingleEditOperation[], opts: IApplyEditsOptions): Promise<boolean>;
 	$tryInsertSnippet(id: string, modelVersionId: number, template: string, selections: readonly IRange[], opts: IUndoStopOptions): Promise<boolean>;
 	$getDiffInformation(id: string): Promise<IChange[]>;
+	$requestFoldingRegions(id: string): void;
+	$releaseFoldingRegions(id: string): void;
 }
 
 export interface MainThreadTreeViewsShape extends IDisposable {
@@ -2371,10 +2373,35 @@ export interface ISelectionChangeEvent {
 	source?: string;
 }
 
+export interface IFoldingRegionDto {
+	readonly id: number;
+	readonly startLineNumber: number;
+	readonly endLineNumber: number;
+	readonly isCollapsed: boolean;
+	readonly level: number;
+}
+
+export interface IFoldingCollapseStateChangeDto {
+	readonly id: number;
+	readonly isCollapsed: boolean;
+}
+
+export interface IFoldingRegionsSnapshot {
+	readonly documentVersion: number;
+	readonly regions: readonly IFoldingRegionDto[];
+}
+
+export interface IFoldingRegionsCollapseDelta {
+	readonly documentVersion: number;
+	readonly changes: readonly IFoldingCollapseStateChangeDto[];
+}
+
 export interface ExtHostEditorsShape {
 	$acceptEditorPropertiesChanged(id: string, props: IEditorPropertiesChangeData): void;
 	$acceptEditorPositionData(data: ITextEditorPositionData): void;
 	$acceptEditorDiffInformation(id: string, diffInformation: ITextEditorDiffInformation[] | undefined): void;
+	$acceptEditorFoldingRegions(id: string, snapshot: IFoldingRegionsSnapshot): void;
+	$acceptEditorFoldingCollapseState(id: string, delta: IFoldingRegionsCollapseDelta): void;
 }
 
 export interface IDocumentsAndEditorsDelta {

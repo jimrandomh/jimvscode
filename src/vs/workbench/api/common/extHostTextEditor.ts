@@ -9,7 +9,7 @@ import { IdGenerator } from '../../../base/common/idGenerator.js';
 import { TextEditorCursorStyle } from '../../../editor/common/config/editorOptions.js';
 import { IRange } from '../../../editor/common/core/range.js';
 import { ISingleEditOperation } from '../../../editor/common/core/editOperation.js';
-import { IResolvedTextEditorConfiguration, ITextEditorConfigurationUpdate, MainThreadTextEditorsShape } from './extHost.protocol.js';
+import { IFoldingRegionsCollapseDelta, IFoldingRegionsSnapshot, IResolvedTextEditorConfiguration, ITextEditorConfigurationUpdate, MainThreadTextEditorsShape } from './extHost.protocol.js';
 import * as TypeConverters from './extHostTypeConverters.js';
 import { EndOfLine, Position, Range, Selection, SnippetString, TextEditorLineNumbersStyle, TextEditorRevealType } from './extHostTypes.js';
 import type * as vscode from 'vscode';
@@ -404,6 +404,29 @@ export class ExtHostTextEditorOptions {
 	}
 }
 
+/**
+ * Immutable snapshot of a folding region exposed to extensions.
+ */
+class FoldingRegionInfoImpl implements vscode.FoldingRegionInfo {
+	constructor(
+		public readonly id: number,
+		public readonly range: Range,
+		public readonly isCollapsed: boolean,
+		public readonly level: number,
+	) {
+		Object.freeze(this);
+	}
+
+	with(changes: { range?: Range; isCollapsed?: boolean }): FoldingRegionInfoImpl {
+		return new FoldingRegionInfoImpl(
+			this.id,
+			changes.range ?? this.range,
+			changes.isCollapsed ?? this.isCollapsed,
+			this.level,
+		);
+	}
+}
+
 export class ExtHostTextEditor {
 
 	private _selections: Selection[];
@@ -413,6 +436,8 @@ export class ExtHostTextEditor {
 	private _disposed: boolean = false;
 	private _hasDecorationsForKey = new Set<string>();
 	private _diffInformation: vscode.TextEditorDiffInformation[] | undefined;
+	private _foldingRegions: readonly FoldingRegionInfoImpl[] = [];
+	private _foldingActive: boolean = false;
 
 	readonly value: vscode.TextEditor;
 
@@ -468,6 +493,16 @@ export class ExtHostTextEditor {
 			},
 			set visibleRanges(_value: Range[]) {
 				throw new ReadonlyError('visibleRanges');
+			},
+			// --- folding regions (proposed API: foldingState)
+			get foldingRegions(): readonly vscode.FoldingRegionInfo[] {
+				if (!that._foldingActive) {
+					that._activateFoldingMirror();
+				}
+				return that._foldingRegions;
+			},
+			set foldingRegions(_value) {
+				throw new ReadonlyError('foldingRegions');
 			},
 			get diffInformation() {
 				return that._diffInformation;
@@ -610,6 +645,88 @@ export class ExtHostTextEditor {
 		this._selections = selections;
 	}
 
+	_activateFoldingMirror(): void {
+		if (this._foldingActive || this._disposed) {
+			return;
+		}
+		this._foldingActive = true;
+		this._proxy.$requestFoldingRegions(this.id);
+	}
+
+	_releaseFoldingMirror(): void {
+		if (!this._foldingActive) {
+			return;
+		}
+		this._foldingActive = false;
+		this._foldingRegions = [];
+		if (!this._disposed) {
+			this._proxy.$releaseFoldingRegions(this.id);
+		}
+	}
+
+	isFoldingMirrorActive(): boolean {
+		return this._foldingActive;
+	}
+
+	_acceptFoldingRegions(snapshot: IFoldingRegionsSnapshot): readonly FoldingRegionInfoImpl[] {
+		ok(!this._disposed);
+		const regions: FoldingRegionInfoImpl[] = new Array(snapshot.regions.length);
+		for (let i = 0; i < snapshot.regions.length; i++) {
+			const r = snapshot.regions[i];
+			// Main thread uses 1-based line numbers; ext-host Range is 0-based.
+			const range = new Range(r.startLineNumber - 1, 0, r.endLineNumber - 1, 0);
+			regions[i] = new FoldingRegionInfoImpl(r.id, range, r.isCollapsed, r.level);
+		}
+		this._foldingRegions = regions;
+		return regions;
+	}
+
+	_acceptFoldingCollapseState(delta: IFoldingRegionsCollapseDelta): readonly FoldingRegionInfoImpl[] {
+		ok(!this._disposed);
+		if (delta.changes.length === 0) {
+			return [];
+		}
+		const byId = new Map<number, boolean>();
+		for (const change of delta.changes) {
+			byId.set(change.id, change.isCollapsed);
+		}
+		const next: FoldingRegionInfoImpl[] = new Array(this._foldingRegions.length);
+		const changed: FoldingRegionInfoImpl[] = [];
+		for (let i = 0; i < this._foldingRegions.length; i++) {
+			const region = this._foldingRegions[i];
+			const newCollapsed = byId.get(region.id);
+			if (newCollapsed === undefined || newCollapsed === region.isCollapsed) {
+				next[i] = region;
+			} else {
+				const updated = region.with({ isCollapsed: newCollapsed });
+				next[i] = updated;
+				changed.push(updated);
+			}
+		}
+		this._foldingRegions = next;
+		return changed;
+	}
+
+	/**
+	 * Apply text-edit shifts to mirrored fold ranges without round-tripping to the
+	 * main thread. Best-effort: the most common edits (insert/delete entire lines
+	 * before/after/inside a fold) are exact; overlapping edits that destroy fold
+	 * boundaries are corrected by the impending structural event from the renderer.
+	 */
+	_shiftFoldingRanges(changes: readonly vscode.TextDocumentContentChangeEvent[]): void {
+		if (!this._foldingActive || this._foldingRegions.length === 0 || changes.length === 0) {
+			return;
+		}
+		// Process changes from highest position to lowest so each change's range
+		// remains valid against the still-being-shifted region list.
+		const sorted = changes.slice().sort((a, b) => b.range.start.line - a.range.start.line);
+		let regions: readonly FoldingRegionInfoImpl[] = this._foldingRegions;
+		for (const change of sorted) {
+			regions = shiftRegionsForChange(regions, change);
+		}
+		this._foldingRegions = regions;
+	}
+
 	_acceptDiffInformation(diffInformation: vscode.TextEditorDiffInformation[] | undefined): void {
 		ok(!this._disposed);
 		this._diffInformation = diffInformation;
@@ -687,4 +804,62 @@ export class ExtHostTextEditor {
 			return null;
 		});
 	}
+}
+
+export function shiftRegionsForChange(
+	regions: readonly FoldingRegionInfoImpl[],
+	change: vscode.TextDocumentContentChangeEvent,
+): readonly FoldingRegionInfoImpl[] {
+	const editStart = change.range.start.line;
+	const editEnd = change.range.end.line;
+	const deletedLines = editEnd - editStart;
+	const insertedLines = countNewlines(change.text);
+	const lineDelta = insertedLines - deletedLines;
+	if (lineDelta === 0 && deletedLines === 0) {
+		return regions;
+	}
+	const next: FoldingRegionInfoImpl[] = [];
+	for (const region of regions) {
+		const startLine = region.range.start.line;
+		const endLine = region.range.end.line;
+		// Region fully inside the deletion — drop it. A structural event will
+		// republish the corrected region set after the provider re-runs.
+		if (startLine >= editStart && endLine < editEnd) {
+			continue;
+		}
+		const newStart = shiftLine(startLine, editStart, editEnd, lineDelta);
+		const newEnd = shiftLine(endLine, editStart, editEnd, lineDelta);
+		if (newEnd < newStart) {
+			continue;
+		}
+		if (newStart === startLine && newEnd === endLine) {
+			next.push(region);
+			continue;
+		}
+		const range = new Range(newStart, 0, newEnd, 0);
+		next.push(region.with({ range }));
+	}
+	return next;
+}
+
+function shiftLine(line: number, editStart: number, editEnd: number, lineDelta: number): number {
+	if (line < editStart) {
+		return line;
+	}
+	if (line < editEnd) {
+		// Line was inside the edit's deletion range; clamp to the edit's start
+		// line. Best-effort — the renderer will republish if this damages the fold.
+		return editStart;
+	}
+	return line + lineDelta;
+}
+
+function countNewlines(text: string): number {
+	let count = 0;
+	for (let i = 0; i < text.length; i++) {
+		if (text.charCodeAt(i) === 10 /* \n */) {
+			count++;
+		}
+	}
+	return count;
 }

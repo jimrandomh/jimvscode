@@ -8,11 +8,12 @@ import { Emitter, Event } from '../../../base/common/event.js';
 import { Disposable } from '../../../base/common/lifecycle.js';
 import { URI } from '../../../base/common/uri.js';
 import { IExtensionDescription } from '../../../platform/extensions/common/extensions.js';
-import { ExtHostEditorsShape, IEditorPropertiesChangeData, IMainContext, ITextDocumentShowOptions, ITextEditorDiffInformation, ITextEditorPositionData, MainContext, MainThreadTextEditorsShape } from './extHost.protocol.js';
+import { ExtHostEditorsShape, IEditorPropertiesChangeData, IFoldingRegionsCollapseDelta, IFoldingRegionsSnapshot, IMainContext, ITextDocumentShowOptions, ITextEditorDiffInformation, ITextEditorPositionData, MainContext, MainThreadTextEditorsShape } from './extHost.protocol.js';
+import { ExtHostDocuments } from './extHostDocuments.js';
 import { ExtHostDocumentsAndEditors } from './extHostDocumentsAndEditors.js';
 import { ExtHostTextEditor, TextEditorDecorationType } from './extHostTextEditor.js';
 import * as TypeConverters from './extHostTypeConverters.js';
-import { TextEditorSelectionChangeKind, TextEditorChangeKind } from './extHostTypes.js';
+import { TextEditorSelectionChangeKind, TextEditorChangeKind, TextEditorFoldingRegionsChangeKind } from './extHostTypes.js';
 import * as vscode from 'vscode';
 
 export class ExtHostEditors extends Disposable implements ExtHostEditorsShape {
@@ -22,6 +23,7 @@ export class ExtHostEditors extends Disposable implements ExtHostEditorsShape {
 	private readonly _onDidChangeTextEditorVisibleRanges = this._register(new Emitter<vscode.TextEditorVisibleRangesChangeEvent>());
 	private readonly _onDidChangeTextEditorViewColumn = this._register(new Emitter<vscode.TextEditorViewColumnChangeEvent>());
 	private readonly _onDidChangeTextEditorDiffInformation = this._register(new Emitter<vscode.TextEditorDiffInformationChangeEvent>());
+	private readonly _onDidChangeTextEditorFoldingRegions = this._register(new Emitter<vscode.TextEditorFoldingRegionsChangeEvent>());
 	private readonly _onDidChangeActiveTextEditor = this._register(new Emitter<vscode.TextEditor | undefined>());
 	private readonly _onDidChangeVisibleTextEditors = this._register(new Emitter<readonly vscode.TextEditor[]>());
 
@@ -30,6 +32,7 @@ export class ExtHostEditors extends Disposable implements ExtHostEditorsShape {
 	readonly onDidChangeTextEditorVisibleRanges: Event<vscode.TextEditorVisibleRangesChangeEvent> = this._onDidChangeTextEditorVisibleRanges.event;
 	readonly onDidChangeTextEditorViewColumn: Event<vscode.TextEditorViewColumnChangeEvent> = this._onDidChangeTextEditorViewColumn.event;
 	readonly onDidChangeTextEditorDiffInformation: Event<vscode.TextEditorDiffInformationChangeEvent> = this._onDidChangeTextEditorDiffInformation.event;
+	readonly onDidChangeTextEditorFoldingRegions: Event<vscode.TextEditorFoldingRegionsChangeEvent> = this._onDidChangeTextEditorFoldingRegions.event;
 	readonly onDidChangeActiveTextEditor: Event<vscode.TextEditor | undefined> = this._onDidChangeActiveTextEditor.event;
 	readonly onDidChangeVisibleTextEditors: Event<readonly vscode.TextEditor[]> = this._onDidChangeVisibleTextEditors.event;
 
@@ -38,12 +41,33 @@ export class ExtHostEditors extends Disposable implements ExtHostEditorsShape {
 	constructor(
 		mainContext: IMainContext,
 		private readonly _extHostDocumentsAndEditors: ExtHostDocumentsAndEditors,
+		extHostDocuments?: ExtHostDocuments,
 	) {
 		super();
 		this._proxy = mainContext.getProxy(MainContext.MainThreadTextEditors);
 
 		this._register(this._extHostDocumentsAndEditors.onDidChangeVisibleTextEditors(e => this._onDidChangeVisibleTextEditors.fire(e)));
 		this._register(this._extHostDocumentsAndEditors.onDidChangeActiveTextEditor(e => this._onDidChangeActiveTextEditor.fire(e)));
+
+		if (extHostDocuments) {
+			this._register(extHostDocuments.onDidChangeDocument(e => this._onDocumentChanged(e)));
+		}
+	}
+
+	private _onDocumentChanged(e: vscode.TextDocumentChangeEvent): void {
+		if (e.contentChanges.length === 0) {
+			return;
+		}
+		const uri = e.document.uri.toString();
+		for (const editor of this._extHostDocumentsAndEditors.allEditors()) {
+			if (!editor.isFoldingMirrorActive()) {
+				continue;
+			}
+			if (editor.value.document.uri.toString() !== uri) {
+				continue;
+			}
+			editor._shiftFoldingRanges(e.contentChanges);
+		}
 	}
 
 	getActiveTextEditor(): vscode.TextEditor | undefined {
@@ -221,6 +245,37 @@ export class ExtHostEditors extends Disposable implements ExtHostEditorsShape {
 		this._onDidChangeTextEditorDiffInformation.fire({
 			textEditor: textEditor.value,
 			diffInformation: result
+		});
+	}
+
+	$acceptEditorFoldingRegions(id: string, snapshot: IFoldingRegionsSnapshot): void {
+		const textEditor = this._extHostDocumentsAndEditors.getEditor(id);
+		if (!textEditor) {
+			return;
+		}
+		textEditor._acceptFoldingRegions(snapshot);
+		this._onDidChangeTextEditorFoldingRegions.fire({
+			textEditor: textEditor.value,
+			documentVersion: snapshot.documentVersion,
+			kind: TextEditorFoldingRegionsChangeKind.Structural,
+			collapseStateChanged: [],
+		});
+	}
+
+	$acceptEditorFoldingCollapseState(id: string, delta: IFoldingRegionsCollapseDelta): void {
+		const textEditor = this._extHostDocumentsAndEditors.getEditor(id);
+		if (!textEditor) {
+			return;
+		}
+		const changed = textEditor._acceptFoldingCollapseState(delta);
+		if (changed.length === 0) {
+			return;
+		}
+		this._onDidChangeTextEditorFoldingRegions.fire({
+			textEditor: textEditor.value,
+			documentVersion: delta.documentVersion,
+			kind: TextEditorFoldingRegionsChangeKind.State,
+			collapseStateChanged: changed,
 		});
 	}
 

@@ -16,6 +16,7 @@ import { CommandsRegistry } from '../../../platform/commands/common/commands.js'
 import { ITextEditorOptions, IResourceEditorInput, EditorActivation, EditorResolution, ITextEditorDiffInformation, isTextEditorDiffInformationEqual, ITextEditorChange } from '../../../platform/editor/common/editor.js';
 import { ServicesAccessor } from '../../../platform/instantiation/common/instantiation.js';
 import { MainThreadTextEditor } from './mainThreadEditor.js';
+import { MainThreadEditorFoldingActivator } from './mainThreadEditorFolding.js';
 import { ExtHostContext, ExtHostEditorsShape, IApplyEditsOptions, ITextDocumentShowOptions, ITextEditorConfigurationUpdate, ITextEditorPositionData, IUndoStopOptions, MainThreadTextEditorsShape, TextEditorRevealType } from '../common/extHost.protocol.js';
 import { editorGroupToColumn, columnToEditorGroup, EditorGroupColumn } from '../../services/editor/common/editorGroupColumn.js';
 import { IEditorService } from '../../services/editor/common/editorService.js';
@@ -53,6 +54,7 @@ export class MainThreadTextEditors implements MainThreadTextEditorsShape {
 	private _textEditorsListenersMap: { [editorId: string]: IDisposable[] };
 	private _editorPositionData: ITextEditorPositionData | null;
 	private _registeredDecorationTypes: { [decorationType: string]: boolean };
+	private readonly _foldingActivator: MainThreadEditorFoldingActivator;
 
 	constructor(
 		private readonly _editorLocator: IMainThreadEditorLocator,
@@ -75,6 +77,7 @@ export class MainThreadTextEditors implements MainThreadTextEditorsShape {
 		this._toDispose.add(this._editorGroupService.onDidMoveGroup(() => this._updateActiveAndVisibleTextEditors()));
 
 		this._registeredDecorationTypes = Object.create(null);
+		this._foldingActivator = new MainThreadEditorFoldingActivator(this._proxy);
 	}
 
 	dispose(): void {
@@ -82,6 +85,7 @@ export class MainThreadTextEditors implements MainThreadTextEditorsShape {
 			dispose(this._textEditorsListenersMap[editorId]);
 		});
 		this._textEditorsListenersMap = Object.create(null);
+		this._foldingActivator.dispose();
 		this._toDispose.dispose();
 		for (const decorationType in this._registeredDecorationTypes) {
 			this._codeEditorService.removeDecorationType(decorationType);
@@ -108,6 +112,7 @@ export class MainThreadTextEditors implements MainThreadTextEditorsShape {
 	handleTextEditorRemoved(id: string): void {
 		dispose(this._textEditorsListenersMap[id]);
 		delete this._textEditorsListenersMap[id];
+		this._foldingActivator.editorRemoved(id);
 	}
 
 	private _updateActiveAndVisibleTextEditors(): void {
@@ -365,6 +370,18 @@ export class MainThreadTextEditors implements MainThreadTextEditorsShape {
 		key = `${this._instanceId}-${key}`;
 		delete this._registeredDecorationTypes[key];
 		this._codeEditorService.removeDecorationType(key);
+	}
+
+	$requestFoldingRegions(id: string): void {
+		const editor = this._editorLocator.getEditor(id);
+		if (!editor) {
+			return;
+		}
+		this._foldingActivator.request(id, editor);
+	}
+
+	$releaseFoldingRegions(id: string): void {
+		this._foldingActivator.release(id);
 	}
 
 	$getDiffInformation(id: string): Promise<IChange[]> {

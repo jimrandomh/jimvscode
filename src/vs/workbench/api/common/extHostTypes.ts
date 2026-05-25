@@ -699,6 +699,11 @@ export enum TextEditorChangeKind {
 	Modification = 3
 }
 
+export enum TextEditorFoldingRegionsChangeKind {
+	Structural = 1,
+	State = 2,
+}
+
 export enum TextDocumentChangeReason {
 	Undo = 1,
 	Redo = 2,

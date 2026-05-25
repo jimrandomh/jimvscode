@@ -9,10 +9,11 @@ import { mock } from '../../../../base/test/common/mock.js';
 import { ensureNoDisposablesAreLeakedInTestSuite } from '../../../../base/test/common/utils.js';
 import { RenderLineNumbersType, TextEditorCursorStyle } from '../../../../editor/common/config/editorOptions.js';
 import { NullLogService } from '../../../../platform/log/common/log.js';
-import { IResolvedTextEditorConfiguration, ITextEditorConfigurationUpdate, MainThreadTextEditorsShape } from '../../common/extHost.protocol.js';
+import { IFoldingRegionsCollapseDelta, IFoldingRegionsSnapshot, IResolvedTextEditorConfiguration, ITextEditorConfigurationUpdate, MainThreadTextEditorsShape } from '../../common/extHost.protocol.js';
 import { ExtHostDocumentData } from '../../common/extHostDocumentData.js';
-import { ExtHostTextEditor, ExtHostTextEditorOptions } from '../../common/extHostTextEditor.js';
+import { ExtHostTextEditor, ExtHostTextEditorOptions, shiftRegionsForChange } from '../../common/extHostTextEditor.js';
 import { Range, TextEditorLineNumbersStyle } from '../../common/extHostTypes.js';
+import type * as vscode from 'vscode';
 
 suite('ExtHostTextEditor', () => {
 
@@ -89,7 +90,9 @@ suite('ExtHostTextEditorOptions', () => {
 			$trySetSelections: undefined!,
 			$tryApplyEdits: undefined!,
 			$tryInsertSnippet: undefined!,
-			$getDiffInformation: undefined!
+			$getDiffInformation: undefined!,
+			$requestFoldingRegions: undefined!,
+			$releaseFoldingRegions: undefined!
 		};
 		opts = new ExtHostTextEditorOptions(mockProxy, '1', {
 			tabSize: 4,
@@ -518,6 +521,182 @@ suite('ExtHostTextEditorOptions', () => {
 			lineNumbers: RenderLineNumbersType.Relative
 		});
 		assert.deepStrictEqual(calls, [{ cursorStyle: TextEditorCursorStyle.Block, lineNumbers: RenderLineNumbersType.Relative }]);
+	});
+
+	ensureNoDisposablesAreLeakedInTestSuite();
+});
+
+suite('ExtHostTextEditor folding mirror', () => {
+
+	function makeDoc(): ExtHostDocumentData {
+		return new ExtHostDocumentData(undefined!, URI.file(''), [
+			'line 0', 'line 1', 'line 2', 'line 3', 'line 4', 'line 5', 'line 6', 'line 7',
+		], '\n', 1, 'text', false, 'utf8');
+	}
+
+	function makeEditor(doc: ExtHostDocumentData, proxy?: MainThreadTextEditorsShape): ExtHostTextEditor {
+		const realProxy = proxy ?? new class extends mock<MainThreadTextEditorsShape>() {
+			override $requestFoldingRegions(): void { }
+			override $releaseFoldingRegions(): void { }
+		};
+		return new ExtHostTextEditor('fake', realProxy, new NullLogService(), new Lazy(() => doc.document), [], { cursorStyle: TextEditorCursorStyle.Line, insertSpaces: true, lineNumbers: 1, tabSize: 4, indentSize: 4, originalIndentSize: 'tabSize' }, [], 1);
+	}
+
+	function snapshot(regions: ReadonlyArray<{ id: number; start: number; end: number; isCollapsed?: boolean; level?: number }>): IFoldingRegionsSnapshot {
+		return {
+			documentVersion: 1,
+			regions: regions.map(r => ({
+				id: r.id,
+				startLineNumber: r.start,
+				endLineNumber: r.end,
+				isCollapsed: r.isCollapsed ?? false,
+				level: r.level ?? 0,
+			})),
+		};
+	}
+
+	function fakeChange(startLine: number, startChar: number, endLine: number, endChar: number, text: string): vscode.TextDocumentContentChangeEvent {
+		return {
+			range: new Range(startLine, startChar, endLine, endChar),
+			rangeOffset: 0,
+			rangeLength: 0,
+			text,
+		};
+	}
+
+	test('accept structural snapshot converts to 0-based ranges', () => {
+		const editor = makeEditor(makeDoc());
+		editor._acceptFoldingRegions(snapshot([
+			{ id: 1, start: 2, end: 5, level: 0 },
+		]));
+		const regions = editor.value.foldingRegions;
+		assert.strictEqual(regions.length, 1);
+		assert.strictEqual(regions[0].id, 1);
+		assert.strictEqual(regions[0].range.start.line, 1);
+		assert.strictEqual(regions[0].range.end.line, 4);
+		assert.strictEqual(regions[0].isCollapsed, false);
+	});
+
+	test('collapse delta updates by id, preserves others', () => {
+		const editor = makeEditor(makeDoc());
+		editor._acceptFoldingRegions(snapshot([
+			{ id: 1, start: 1, end: 3, level: 0 },
+			{ id: 2, start: 5, end: 7, level: 0 },
+		]));
+		const delta: IFoldingRegionsCollapseDelta = {
+			documentVersion: 2,
+			changes: [{ id: 2, isCollapsed: true }],
+		};
+		const changed = editor._acceptFoldingCollapseState(delta);
+		assert.strictEqual(changed.length, 1);
+		assert.strictEqual(changed[0].id, 2);
+		assert.strictEqual(changed[0].isCollapsed, true);
+
+		const regions = editor.value.foldingRegions;
+		assert.strictEqual(regions[0].isCollapsed, false);
+		assert.strictEqual(regions[1].isCollapsed, true);
+		// IDs preserved across collapse delta
+		assert.strictEqual(regions[0].id, 1);
+		assert.strictEqual(regions[1].id, 2);
+	});
+
+	test('collapse delta ignores unknown ids', () => {
+		const editor = makeEditor(makeDoc());
+		editor._acceptFoldingRegions(snapshot([
+			{ id: 1, start: 1, end: 3, level: 0 },
+		]));
+		const changed = editor._acceptFoldingCollapseState({
+			documentVersion: 2,
+			changes: [{ id: 999, isCollapsed: true }],
+		});
+		assert.strictEqual(changed.length, 0);
+		assert.strictEqual(editor.value.foldingRegions[0].isCollapsed, false);
+	});
+
+	test('reading foldingRegions activates the mirror exactly once', () => {
+		let requestCount = 0;
+		const proxy = new class extends mock<MainThreadTextEditorsShape>() {
+			override $requestFoldingRegions(): void { requestCount++; }
+			override $releaseFoldingRegions(): void { }
+		};
+		const editor = makeEditor(makeDoc(), proxy);
+
+		assert.strictEqual(editor.isFoldingMirrorActive(), false);
+		void editor.value.foldingRegions;
+		assert.strictEqual(editor.isFoldingMirrorActive(), true);
+		assert.strictEqual(requestCount, 1);
+		void editor.value.foldingRegions;
+		void editor.value.foldingRegions;
+		assert.strictEqual(requestCount, 1, 'subsequent reads should not re-activate');
+	});
+
+	test('shiftRegionsForChange: insert lines above a fold shifts both ends', () => {
+		const editor = makeEditor(makeDoc());
+		editor._acceptFoldingRegions(snapshot([
+			{ id: 1, start: 4, end: 7, level: 0 },  // 0-based: [3, 6]
+		]));
+		editor._activateFoldingMirror();
+		// Insert two newlines at start of line 1 (0-based) => +2 lines above the fold.
+		editor._shiftFoldingRanges([fakeChange(1, 0, 1, 0, '\n\n')]);
+		const regions = editor.value.foldingRegions;
+		assert.strictEqual(regions[0].range.start.line, 5);
+		assert.strictEqual(regions[0].range.end.line, 8);
+	});
+
+	test('shiftRegionsForChange: insert inside a fold extends its end only', () => {
+		const editor = makeEditor(makeDoc());
+		editor._acceptFoldingRegions(snapshot([
+			{ id: 1, start: 2, end: 6, level: 0 },  // 0-based: [1, 5]
+		]));
+		editor._activateFoldingMirror();
+		editor._shiftFoldingRanges([fakeChange(3, 0, 3, 0, '\n')]);
+		const regions = editor.value.foldingRegions;
+		assert.strictEqual(regions[0].range.start.line, 1);
+		assert.strictEqual(regions[0].range.end.line, 6);
+	});
+
+	test('shiftRegionsForChange: delete lines below a fold leaves it alone', () => {
+		const editor = makeEditor(makeDoc());
+		editor._acceptFoldingRegions(snapshot([
+			{ id: 1, start: 1, end: 3, level: 0 },  // 0-based: [0, 2]
+		]));
+		editor._activateFoldingMirror();
+		editor._shiftFoldingRanges([fakeChange(5, 0, 7, 0, '')]);
+		const regions = editor.value.foldingRegions;
+		assert.strictEqual(regions[0].range.start.line, 0);
+		assert.strictEqual(regions[0].range.end.line, 2);
+	});
+
+	test('shiftRegionsForChange: edit fully consuming a fold drops it', () => {
+		const editor = makeEditor(makeDoc());
+		editor._acceptFoldingRegions(snapshot([
+			{ id: 1, start: 2, end: 4, level: 0 },  // 0-based: [1, 3]
+		]));
+		editor._activateFoldingMirror();
+		editor._shiftFoldingRanges([fakeChange(0, 0, 5, 0, '')]);
+		assert.strictEqual(editor.value.foldingRegions.length, 0);
+	});
+
+	test('shiftRegionsForChange: no-op when no edits or no regions', () => {
+		const noRegions = shiftRegionsForChange([], fakeChange(0, 0, 0, 0, 'x'));
+		assert.strictEqual(noRegions.length, 0);
+	});
+
+	test('shifting is idempotent w.r.t. structure event arrival order', () => {
+		// Shift then receive corrected structural; ensure the new snapshot fully
+		// replaces local shifted state (fresh IDs, fresh coords).
+		const editor = makeEditor(makeDoc());
+		editor._acceptFoldingRegions(snapshot([
+			{ id: 1, start: 3, end: 6, level: 0 },
+		]));
+		editor._activateFoldingMirror();
+		editor._shiftFoldingRanges([fakeChange(0, 0, 0, 0, '\n')]);  // shifts to [3,6] in 0-based
+		editor._acceptFoldingRegions(snapshot([
+			{ id: 99, start: 4, end: 7, level: 0 },  // 0-based: [3, 6]
+		]));
+		const regions = editor.value.foldingRegions;
+		assert.strictEqual(regions.length, 1);
+		assert.strictEqual(regions[0].id, 99, 'structural event must assign fresh ids');
 	});
 
 	ensureNoDisposablesAreLeakedInTestSuite();
